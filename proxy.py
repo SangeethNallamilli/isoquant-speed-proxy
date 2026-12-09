@@ -168,13 +168,13 @@ def _warn_metrics(rec: Record, exc: BaseException) -> None:
         log.warning("metrics failed (%s); relay continues", type(exc).__name__)
 
 
-def _fail(rec: Record, status: int, reason: str) -> JSONResponse:
+async def _fail(rec: Record, status: int, reason: str) -> JSONResponse:
     rec.status = status
     rec.error = f"proxy: upstream unreachable: {reason}"
     if not rec.t_start:
         rec.t_start = time.perf_counter()
     try:
-        rec.finish()
+        await rec.afinish()
     except Exception as exc:
         _warn_metrics(rec, exc)
     return error_response(status, reason)
@@ -241,22 +241,50 @@ async def _until_disconnect(receive) -> None:
             return
 
 
+def _hold_for_usage(event: bytes, usage_injected: bool) -> bool:
+    # Content is forwarded as soon as the event is framed. Only a chunk that
+    # might be the injected usage-only event is parsed before that decision.
+    return usage_injected and b'"usage"' in event
+
+
+def _measure_later(rec: Record, backlog: list[tuple[bytes, float]]) -> None:
+    """Apply metrics for events already handed to the client."""
+    if not backlog:
+        return
+    now = backlog[-1][1]
+    for event, arrived in backlog:
+        rec._arrived = arrived
+        try:
+            rec.observe_event(event, False)
+        except Exception as exc:
+            _warn_metrics(rec, exc)
+    backlog.clear()
+    try:
+        rec.maybe_broadcast_progress(now)
+    except Exception as exc:
+        _warn_metrics(rec, exc)
+
+
 async def relay(resp: httpx.Response, rec: Record, usage_injected: bool, receive):
     """Forward each SSE event as it arrives.
 
     Uvicorn does not cancel this task when the client leaves (send becomes a no-op),
     so each upstream read is raced against http.disconnect and the upstream is closed.
+    Metrics run after the bytes are yielded, and only while the next read is still waiting.
     """
     buf = b""
     client_gone = False
     upstream_done = False
     pending: asyncio.Task | None = None
+    backlog: list[tuple[bytes, float]] = []
     disc = asyncio.create_task(_until_disconnect(receive))
     iterator = resp.aiter_raw().__aiter__()
+    # Headers are already on the wire. Show the row while the first token is in flight.
+    note_start(rec)
     try:
+        pending = asyncio.create_task(_anext(iterator))
+        pending.add_done_callback(_quiet_task)
         while True:
-            pending = asyncio.create_task(_anext(iterator))
-            pending.add_done_callback(_quiet_task)
             await asyncio.wait({pending, disc}, return_when=asyncio.FIRST_COMPLETED)
             if not pending.done():
                 client_gone = True
@@ -268,28 +296,38 @@ async def relay(resp: httpx.Response, rec: Record, usage_injected: bool, receive
             if item is None:
                 upstream_done = True
                 break
+            arrived = time.perf_counter()
             buf += item
+            # The next upstream read overlaps the send and any later measurement.
+            if not disc.done():
+                pending = asyncio.create_task(_anext(iterator))
+                pending.add_done_callback(_quiet_task)
             while True:
                 split = _split_sse(buf)
                 if split is None:
                     break
                 event, buf, sep = split
-                forward = True
-                try:
-                    forward = rec.observe_event(event, usage_injected)
-                except Exception as exc:
-                    _warn_metrics(rec, exc)
-                try:
-                    rec.maybe_broadcast_progress()
-                except Exception as exc:
-                    _warn_metrics(rec, exc)
-                if forward:
-                    yield event + sep
+                if _hold_for_usage(event, usage_injected):
+                    forward = True
+                    rec._arrived = arrived
+                    try:
+                        forward = rec.observe_event(event, True)
+                    except Exception as exc:
+                        _warn_metrics(rec, exc)
+                    if not forward:
+                        continue
+                else:
+                    backlog.append((event, arrived))
+                yield event + sep
+            if pending is None or not pending.done():
+                # Next byte has not arrived, so measuring does not hold it.
+                _measure_later(rec, backlog)
             if disc.done():
                 client_gone = True
                 break
         if upstream_done and buf.strip() and not client_gone:
             yield buf
+        _measure_later(rec, backlog)
     except (asyncio.CancelledError, GeneratorExit):
         if not upstream_done:
             client_gone = True
@@ -326,7 +364,8 @@ async def relay(resp: httpx.Response, rec: Record, usage_injected: bool, receive
                 await asyncio.wait_for(resp.aclose(), timeout=1)
         finally:
             try:
-                rec.finish()
+                _measure_later(rec, backlog)
+                await rec.afinish()
             except Exception as exc:
                 _warn_metrics(rec, exc)
 
@@ -426,15 +465,13 @@ async def chat(request: Request) -> Response:
         try:
             upstream = await client.send(outgoing, stream=True)
         except httpx.TimeoutException:
-            return _fail(rec, 504, "timed out")
+            return await _fail(rec, 504, "timed out")
         except httpx.RequestError as exc:
-            return _fail(rec, 502, short_reason(exc))
+            return await _fail(rec, 502, short_reason(exc))
         rec.status = upstream.status_code
         request_id = upstream.headers.get("x-request-id")
         if request_id:
             rec.id = request_id
-        # start fires once the id is known (x-request-id when the upstream sent one).
-        note_start(rec)
         # Assumption: HTTP errors are buffered even when the client asked to stream,
         # so the status and body reach the client unchanged.
         if stream and upstream.status_code < 400:
@@ -449,9 +486,12 @@ async def chat(request: Request) -> Response:
         try:
             payload = await upstream.aread()
         except httpx.TimeoutException:
-            return _fail(rec, 504, "timed out")
+            return await _fail(rec, 504, "timed out")
         except httpx.RequestError as exc:
-            return _fail(rec, 502, short_reason(exc))
+            return await _fail(rec, 502, short_reason(exc))
+        # Clock stops when the upstream body is in hand, before metrics or the log append.
+        if rec.t_done is None:
+            rec.t_done = time.perf_counter()
         if upstream.status_code >= 400:
             rec.error = _upstream_error(payload) or f"upstream status {upstream.status_code}"
         else:
@@ -460,7 +500,7 @@ async def chat(request: Request) -> Response:
             except Exception as exc:
                 _warn_metrics(rec, exc)
         try:
-            rec.finish()
+            await rec.afinish()
         except Exception as exc:
             _warn_metrics(rec, exc)
         return Response(content=payload, status_code=upstream.status_code, headers=_response_headers(upstream))

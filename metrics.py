@@ -156,7 +156,7 @@ class Record:
             if reasoning is not None:
                 self.reasoning_tokens = reasoning
 
-    def _take(self, obj: dict, usage_injected: bool) -> bool:
+    def _take(self, obj: dict, usage_injected: bool, now: float) -> bool:
         """Inspect one JSON payload. Return True only to drop an injected usage-only chunk."""
         choices = obj.get("choices")
         usage = obj.get("usage")
@@ -181,14 +181,20 @@ class Record:
         chars, hit = _inspect_text(delta)
         self.chars += chars
         if hit:
-            now = time.perf_counter()
             if self.t_first is None:
                 self.t_first = now
             self.t_last = now
         return False
 
-    def observe_event(self, event: bytes, usage_injected: bool) -> bool:
-        """Update metrics from one SSE event. False means do not forward it."""
+    def observe_event(self, event: bytes, usage_injected: bool, now: float | None = None) -> bool:
+        """Update metrics from one SSE event. False means do not forward it.
+
+        `now` is when the bytes arrived, so a later call does not move TTFT.
+        The relay stores that time on `_arrived` and calls this after the yield.
+        """
+        if now is None:
+            arrived = getattr(self, "_arrived", None)
+            now = time.perf_counter() if arrived is None else arrived
         forward = True
         for raw_line in event.decode("utf-8", "replace").split("\n"):
             line = raw_line.rstrip("\r")
@@ -198,23 +204,24 @@ class Record:
             if data == "[DONE]":
                 # t_end prefers this moment over the later connection close.
                 if self.t_done is None:
-                    self.t_done = time.perf_counter()
+                    self.t_done = now
                 continue
             try:
                 obj = json.loads(data)
             except Exception:
                 continue
-            if isinstance(obj, dict) and self._take(obj, usage_injected):
+            if isinstance(obj, dict) and self._take(obj, usage_injected, now):
                 forward = False
         return forward
 
     def observe_completion(self, raw: bytes) -> None:
         obj = json.loads(raw)
         if isinstance(obj, dict):
-            self._take(obj, False)
+            self._take(obj, False, time.perf_counter())
 
-    def maybe_broadcast_progress(self) -> None:
-        now = time.perf_counter()
+    def maybe_broadcast_progress(self, now: float | None = None) -> None:
+        if now is None:
+            now = time.perf_counter()
         if self.last_progress and now - self.last_progress < 0.25:
             return
         self.last_progress = now
@@ -242,6 +249,17 @@ class Record:
         broadcast("progress", snap)
 
     def finish(self) -> None:
+        self._finalize()
+        # Sync path for callers that are not on the relay. The request path uses afinish.
+        _write_log(self)
+
+    async def afinish(self) -> None:
+        self._finalize()
+        if os.environ.get("LOG_FILE", ""):
+            # One append after the bytes are done. The thread keeps the loop free.
+            await asyncio.to_thread(_write_log, self)
+
+    def _finalize(self) -> None:
         if self.finished:
             return
         self.finished = True
@@ -262,7 +280,6 @@ class Record:
             self._speeds(end)
         in_flight.pop(self.id, None)
         history.append(self)
-        _write_log(self)
         broadcast("done", self.to_dict())
 
     def _speeds(self, end: float) -> None:

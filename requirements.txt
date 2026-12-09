@@ -2,3 +2,5 @@ fastapi==0.166.0
 uvicorn==0.56.0
 httpx==0.29.0
 python-dotenv==1.2.4
+gunicorn==27.0.1
+uvicorn-worker==0.4.0

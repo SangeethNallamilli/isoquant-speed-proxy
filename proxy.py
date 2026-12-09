@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -15,7 +16,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 
-from metrics import Record, note_start, stats, subscribers
+from metrics import Record, catch_up, load_history, note_start, stats, subscribers
 
 # Warnings share uvicorn's logger. The process logs startup and warnings only.
 log = logging.getLogger("uvicorn.error")
@@ -48,7 +49,10 @@ _HOP = {
 }
 _FORWARD = {"authorization", "content-type", "accept", "isoquant-zdr"}
 
-_DASHBOARD = (Path(__file__).resolve().with_name("dashboard.html")).read_text(encoding="utf-8")
+_DASHBOARD_RAW = (Path(__file__).resolve().with_name("dashboard.html")).read_text(encoding="utf-8")
+# /stats sends this so a tab opened before a deploy can offer to reload the new page.
+_DASHBOARD_REV = hashlib.sha1(_DASHBOARD_RAW.encode()).hexdigest()[:12]
+_DASHBOARD = _DASHBOARD_RAW.replace("__DASHBOARD_REV__", _DASHBOARD_REV)
 
 # Set on Ctrl+C so an open /events stream ends before shutdown cancels it.
 _stopping: asyncio.Event | None = None
@@ -78,6 +82,7 @@ async def lifespan(app: FastAPI):
         signal.signal(sig, handler)
         restored.append((sig, previous))
     app.state.client = httpx.AsyncClient(timeout=httpx.Timeout(TIMEOUT))
+    load_history()
     try:
         yield
     finally:
@@ -87,6 +92,43 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+
+
+class TransitTimingMiddleware:
+    """Time chat requests through the final ASGI body send, without touching stream chunks."""
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope["path"] != "/v1/chat/completions" or scope["method"] != "POST":
+            await self.app(scope, receive, send)
+            return
+        started = time.perf_counter()
+        sent = None
+
+        async def timed_send(message):
+            nonlocal sent
+            await send(message)
+            if message["type"] == "http.response.body" and not message.get("more_body", False):
+                sent = time.perf_counter()
+
+        try:
+            await self.app(scope, receive, timed_send)
+        finally:
+            rec = scope.get("isoquant_record")
+            if rec is not None:
+                if sent is not None:
+                    rec.proxy_transit_ms = round((sent - started) * 1000, 3)
+                    if rec.t_upstream_end is not None and not rec.error and rec.finish_reason != "client_disconnect":
+                        upstream_ms = (rec.t_upstream_end - rec.t_start) * 1000
+                        rec.proxy_overhead_ms = round(max(0.0, rec.proxy_transit_ms - upstream_ms), 3)
+                try:
+                    await rec.afinish()
+                except Exception as exc:
+                    _warn_metrics(rec, exc)
+
+
+app.add_middleware(TransitTimingMiddleware)
 
 
 def build_headers(request: Request) -> dict[str, str]:
@@ -173,10 +215,6 @@ async def _fail(rec: Record, status: int, reason: str) -> JSONResponse:
     rec.error = f"proxy: upstream unreachable: {reason}"
     if not rec.t_start:
         rec.t_start = time.perf_counter()
-    try:
-        await rec.afinish()
-    except Exception as exc:
-        _warn_metrics(rec, exc)
     return error_response(status, reason)
 
 
@@ -295,6 +333,7 @@ async def relay(resp: httpx.Response, rec: Record, usage_injected: bool, receive
                 raise item
             if item is None:
                 upstream_done = True
+                rec.t_upstream_end = time.perf_counter()
                 break
             arrived = time.perf_counter()
             buf += item
@@ -339,8 +378,6 @@ async def relay(resp: httpx.Response, rec: Record, usage_injected: bool, receive
     finally:
         # finish() must run even when closing the upstream socket raises or times out.
         try:
-            if client_gone and not upstream_done:
-                rec.finish_reason = "client_disconnect"
             if not disc.done():
                 disc.cancel()
             with contextlib.suppress(BaseException):
@@ -365,7 +402,12 @@ async def relay(resp: httpx.Response, rec: Record, usage_injected: bool, receive
         finally:
             try:
                 _measure_later(rec, backlog)
-                await rec.afinish()
+                # A finish_reason that already arrived means the answer was complete and the
+                # client hung up before the upstream closed (some clients skip [DONE]). Keep it.
+                if client_gone and not upstream_done and not rec.finish_reason:
+                    rec.finish_reason = "client_disconnect"
+                if rec.t_done is None:
+                    rec.t_done = time.perf_counter()
             except Exception as exc:
                 _warn_metrics(rec, exc)
 
@@ -377,7 +419,10 @@ def health() -> Response:
 
 
 @app.get("/stats")
-def get_stats() -> dict:
+async def get_stats(response: Response) -> dict:
+    # On the event loop, so catch_up() never races a request appending to history.
+    catch_up()
+    response.headers["X-Dashboard-Rev"] = _DASHBOARD_REV
     return stats()
 
 
@@ -452,8 +497,10 @@ async def models(request: Request) -> Response:
 @app.post("/v1/chat/completions")
 async def chat(request: Request) -> Response:
     raw = await request.body()
+    setup_start = time.perf_counter()
     body, model, stream, usage_injected = prepare(raw)
     rec = Record.create(model, stream)
+    request.scope["isoquant_record"] = rec
     upstream = None
     handed = False
     try:
@@ -462,6 +509,7 @@ async def chat(request: Request) -> Response:
             "POST", f"{BASE}/chat/completions", headers=build_headers(request), content=body
         )
         rec.t_start = time.perf_counter()
+        rec.proxy_setup_ms = round((rec.t_start - setup_start) * 1000, 3)
         try:
             upstream = await client.send(outgoing, stream=True)
         except httpx.TimeoutException:
@@ -490,6 +538,7 @@ async def chat(request: Request) -> Response:
         except httpx.RequestError as exc:
             return await _fail(rec, 502, short_reason(exc))
         # Clock stops when the upstream body is in hand, before metrics or the log append.
+        rec.t_upstream_end = time.perf_counter()
         if rec.t_done is None:
             rec.t_done = time.perf_counter()
         if upstream.status_code >= 400:
@@ -499,10 +548,6 @@ async def chat(request: Request) -> Response:
                 rec.observe_completion(payload)
             except Exception as exc:
                 _warn_metrics(rec, exc)
-        try:
-            await rec.afinish()
-        except Exception as exc:
-            _warn_metrics(rec, exc)
         return Response(content=payload, status_code=upstream.status_code, headers=_response_headers(upstream))
     finally:
         if upstream is not None and not handed:

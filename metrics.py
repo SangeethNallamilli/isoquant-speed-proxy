@@ -7,13 +7,13 @@ import os
 import time
 import uuid
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from datetime import datetime
 
 log = logging.getLogger("uvicorn.error")
 
-# Last 200 chat-completion records. Newest is on the right.
-history: deque["Record"] = deque(maxlen=200)
+# Last 1,000 chat-completion records. Newest is on the right.
+history: deque["Record"] = deque(maxlen=1000)
 # Latest progress snapshot per running request, keyed by id.
 in_flight: dict[str, dict] = {}
 # One bounded queue per open /events connection. broadcast() never awaits.
@@ -89,6 +89,9 @@ class Record:
     status: int = 0
     ttft_ms: int | None = None
     total_ms: int = 0
+    proxy_setup_ms: float | None = None
+    proxy_transit_ms: float | None = None
+    proxy_overhead_ms: float | None = None
     prompt_tokens: int | None = None
     cached_tokens: int | None = None
     completion_tokens: int | None = None
@@ -99,6 +102,7 @@ class Record:
     finish_reason: str | None = None
     error: str | None = None
     t_start: float = 0.0
+    t_upstream_end: float | None = None
     t_first: float | None = None
     t_last: float | None = None
     t_done: float | None = None
@@ -107,6 +111,7 @@ class Record:
     metrics_warned: bool = False
     finished: bool = False
     last_progress: float = 0.0
+    last_reasoning: float | None = None
 
     @classmethod
     def create(cls, model: str, stream: bool) -> "Record":
@@ -126,6 +131,9 @@ class Record:
             "status": self.status,
             "ttft_ms": self.ttft_ms,
             "total_ms": self.total_ms,
+            "proxy_setup_ms": self.proxy_setup_ms,
+            "proxy_transit_ms": self.proxy_transit_ms,
+            "proxy_overhead_ms": self.proxy_overhead_ms,
             "prompt_tokens": self.prompt_tokens,
             "cached_tokens": self.cached_tokens,
             "completion_tokens": self.completion_tokens,
@@ -178,6 +186,11 @@ class Record:
             delta = message if isinstance(message, dict) else None
         if not isinstance(delta, dict):
             return False
+        if self.stream:
+            reasoning = delta.get("reasoning_content")
+            alternate = delta.get("reasoning")
+            if (isinstance(reasoning, str) and reasoning) or (isinstance(alternate, str) and alternate):
+                self.last_reasoning = now
         chars, hit = _inspect_text(delta)
         self.chars += chars
         if hit:
@@ -243,6 +256,8 @@ class Record:
             "tokens_so_far": tokens,
             "live_tps": live,
         }
+        if self.last_reasoning is not None:
+            snap["reasoning_age_ms"] = max(0, round((now - self.last_reasoning) * 1000))
         row = in_flight.get(self.id)
         if row is not None:
             row.update(snap)
@@ -316,6 +331,88 @@ def _write_log(rec: Record) -> None:
             handle.write(json.dumps(rec.to_dict()) + "\n")
     except Exception as exc:
         log.warning("LOG_FILE write failed (%s)", type(exc).__name__)
+
+
+# Record fields saved by to_dict(). Everything else is live-request state.
+_SAVED = {f.name for f in fields(Record)} & set(Record.create("", False).to_dict())
+# How far into LOG_FILE this process has read.
+_log_offset = 0
+
+
+def _from_line(line: bytes) -> Record | None:
+    try:
+        data = json.loads(line)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    if not all(isinstance(data.get(key), str) for key in ("id", "time", "model")):
+        return None
+    try:
+        rec = Record(**{key: data[key] for key in _SAVED if key in data})
+    except TypeError:
+        return None
+    rec.finished = True
+    return rec
+
+
+def load_history() -> int:
+    """Seed history with the last 1,000 LOG_FILE rows so a restart or reload keeps them.
+
+    Called once at startup, before requests are served. Returns the number loaded.
+    """
+    global _log_offset
+    path = os.environ.get("LOG_FILE", "")
+    if not path:
+        return 0
+    try:
+        with open(path, "rb") as handle:
+            lines = deque(handle, maxlen=history.maxlen)
+            _log_offset = handle.tell()
+    except FileNotFoundError:
+        return 0
+    except OSError as exc:
+        log.warning("LOG_FILE read failed (%s)", type(exc).__name__)
+        return 0
+    # A line still being written by another process is read later by catch_up().
+    if lines and not lines[-1].endswith(b"\n"):
+        _log_offset -= len(lines.pop())
+    loaded = [rec for rec in map(_from_line, lines) if rec is not None]
+    history.extend(loaded)
+    return len(loaded)
+
+
+def catch_up() -> None:
+    """Add LOG_FILE rows written by another process since the last read.
+
+    After a reload, the old worker can finish a stream and log it after this
+    process loaded history. Rows are appended in file order; ids already held are skipped.
+    """
+    global _log_offset
+    path = os.environ.get("LOG_FILE", "")
+    if not path:
+        return
+    try:
+        size = os.path.getsize(path)
+        if size < _log_offset:
+            _log_offset = 0  # File was truncated or replaced.
+        if size == _log_offset:
+            return
+        with open(path, "rb") as handle:
+            handle.seek(_log_offset)
+            data = handle.read(size - _log_offset)
+    except OSError:
+        return
+    end = data.rfind(b"\n")
+    if end < 0:
+        return
+    _log_offset += end + 1
+    known = {rec.id for rec in history}
+    for line in data[: end + 1].splitlines():
+        rec = _from_line(line)
+        if rec is not None and rec.id not in known:
+            history.append(rec)
+            known.add(rec.id)
 
 
 def _ok(rec: Record) -> bool:

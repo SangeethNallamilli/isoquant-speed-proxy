@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Isoquant Speed Proxy</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #0e1116; color: #e6edf3; font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  header { display: flex; justify-content: space-between; align-items: center; padding: 14px 18px; border-bottom: 1px solid #21262d; }
+  h1 { font-size: 14px; margin: 0; font-weight: 600; }
+  #conn { font-size: 12px; }
+  .live { color: #3fb950; }
+  .wait { color: #8b949e; }
+  main { padding: 16px 18px 32px; display: grid; gap: 14px; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 8px; }
+  .card, .panel { background: #161b22; border: 1px solid #21262d; border-radius: 8px; }
+  .card { padding: 10px 12px; }
+  .k { color: #8b949e; font-size: 11px; }
+  .v { font-size: 22px; margin-top: 4px; }
+  .panel { padding: 10px 12px; overflow-x: auto; }
+  h2 { margin: 0 0 8px; font-size: 11px; color: #8b949e; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; }
+  svg { width: 100%; height: 88px; display: block; background: #0e1116; border-radius: 4px; }
+  polyline { fill: none; stroke: #58a6ff; stroke-width: 2; vector-effect: non-scaling-stroke; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 5px 8px; border-bottom: 1px solid #21262d; white-space: nowrap; }
+  th { color: #8b949e; font-weight: 600; }
+  tr.bad td { color: #f85149; }
+  .muted { color: #8b949e; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Isoquant Speed Proxy</h1>
+  <div id="conn" class="wait">Reconnecting…</div>
+</header>
+<main>
+  <section class="panel"><h2>In flight</h2><div id="flight"><span class="muted">Idle</span></div></section>
+  <section class="cards" id="cards"></section>
+  <section class="panel"><h2>Speed trend</h2><svg id="trend" viewBox="0 0 100 40" preserveAspectRatio="none"></svg></section>
+  <section class="panel"><h2>Per model</h2><div id="models"><span class="muted">No data</span></div></section>
+  <section class="panel"><h2>Recent</h2>
+    <table><thead><tr>
+      <th>time</th><th>model</th><th>stream</th><th>status</th><th>TTFT</th><th>output tokens</th><th>decode tok/s</th><th>e2e tok/s</th><th>total</th><th>finish</th>
+    </tr></thead><tbody id="rows"></tbody></table>
+  </section>
+</main>
+<script>
+let recent = [];
+const inflight = new Map();
+const totals = {requests: 0, errors: 0};
+let refreshGen = 0;
+let connectedOnce = false;
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"]/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+}
+function median(nums) {
+  const a = nums.filter((n) => n != null).map(Number).sort((x, y) => x - y);
+  if (!a.length) return null;
+  const m = a.length >> 1;
+  return a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2;
+}
+function num(n, d) { return n == null || Number.isNaN(Number(n)) ? "—" : Number(n).toFixed(d); }
+function whole(n) { return n == null || Number.isNaN(Number(n)) ? "—" : String(Math.round(Number(n))); }
+function failed(r) { return r.status >= 400 || !!r.error; }
+
+function render() {
+  const rows = [...inflight.values()];
+  document.getElementById("flight").innerHTML = rows.length ? rows.map((r) => {
+    const sec = (Number(r.elapsed_ms || 0) / 1000).toFixed(1);
+    return `<div>${esc(r.model || "?")} · ${sec}s · ${r.tokens_so_far ?? 0} tok · ${num(r.live_tps, 1)} tok/s</div>`;
+  }).join("") : `<span class="muted">Idle</span>`;
+
+  const last50 = recent.slice(0, 50);
+  const ok50 = last50.filter((r) => !failed(r));
+  const last = recent[0];
+  const cards = [
+    ["Last decode tok/s", num(last && last.decode_tps, 1)],
+    ["Median decode (50)", num(median(ok50.map((r) => r.decode_tps)), 1)],
+    ["Median TTFT ms", whole(median(ok50.map((r) => r.ttft_ms)))],
+    ["Requests", String(totals.requests)],
+    ["Errors", String(totals.errors)],
+  ];
+  document.getElementById("cards").innerHTML = cards.map(([k, v]) =>
+    `<div class="card"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div></div>`).join("");
+
+  // Polyline uses non-null decode tok/s from the newest 50, oldest on the left.
+  const pts = last50.filter((r) => !failed(r) && r.decode_tps != null).map((r) => r.decode_tps).reverse();
+  const svg = document.getElementById("trend");
+  if (pts.length < 2) svg.innerHTML = "";
+  else {
+    const mn = Math.min(...pts), mx = Math.max(...pts), span = (mx - mn) || 1;
+    const poly = pts.map((p, i) => {
+      const x = (i / (pts.length - 1)) * 100;
+      const y = 38 - ((p - mn) / span) * 36;
+      return `${x.toFixed(2)},${y.toFixed(2)}`;
+    }).join(" ");
+    svg.innerHTML = `<polyline points="${poly}"/>`;
+  }
+
+  const by = {};
+  for (const r of recent) {
+    const b = by[r.model] || (by[r.model] = {n: 0, d: [], t: []});
+    b.n++;
+    if (failed(r)) continue;
+    if (r.decode_tps != null) b.d.push(r.decode_tps);
+    if (r.ttft_ms != null) b.t.push(r.ttft_ms);
+  }
+  const keys = Object.keys(by).sort();
+  document.getElementById("models").innerHTML = keys.length
+    ? `<table><thead><tr><th>model</th><th>requests</th><th>median decode</th><th>median TTFT</th></tr></thead><tbody>${
+      keys.map((k) => `<tr><td>${esc(k)}</td><td>${by[k].n}</td><td>${num(median(by[k].d), 1)}</td><td>${whole(median(by[k].t))}</td></tr>`).join("")
+    }</tbody></table>`
+    : `<span class="muted">No data</span>`;
+
+  document.getElementById("rows").innerHTML = last50.map((r) => {
+    let out = "—";
+    if (r.completion_tokens != null) {
+      out = (r.estimated ? "~" : "") + r.completion_tokens;
+      if (r.reasoning_tokens != null) out += " r" + r.reasoning_tokens;
+    }
+    const when = String(r.time || "").replace("T", " ");
+    const why = r.finish_reason || (failed(r) ? r.error : "") || "";
+    return `<tr class="${failed(r) ? "bad" : ""}"><td>${esc(when)}</td><td>${esc(r.model)}</td><td>${r.stream ? "yes" : "no"}</td><td>${esc(r.status)}</td><td>${whole(r.ttft_ms)}</td><td>${esc(out)}</td><td>${num(r.decode_tps, 1)}</td><td>${num(r.e2e_tps, 1)}</td><td>${whole(r.total_ms)}</td><td>${esc(why)}</td></tr>`;
+  }).join("");
+}
+
+function track(p) {
+  const row = Object.assign(inflight.get(p.id) || {}, p);
+  row._t0 = Date.now() - (Number(p.elapsed_ms) || 0);
+  inflight.set(p.id, row);
+}
+function applyDone(rec) {
+  inflight.delete(rec.id);
+  const i = recent.findIndex((r) => r.id === rec.id);
+  if (i === -1) {
+    recent.unshift(rec);
+    totals.requests++;
+    if (failed(rec)) totals.errors++;
+  } else recent[i] = rec;
+  if (recent.length > 200) recent.length = 200;
+}
+async function refresh() {
+  const gen = ++refreshGen;
+  const res = await fetch("/stats");
+  if (!res.ok || gen !== refreshGen) return;
+  const data = await res.json();
+  if (gen !== refreshGen) return;
+  totals.requests = data.summary.requests;
+  totals.errors = data.summary.errors;
+  recent = data.recent || [];
+  inflight.clear();
+  for (const row of data.in_flight || []) track(row);
+  render();
+}
+function setConn(live) {
+  const el = document.getElementById("conn");
+  el.textContent = live ? "Live" : "Reconnecting…";
+  el.className = live ? "live" : "wait";
+}
+async function boot() {
+  try { await refresh(); } catch (e) { /* proxy may be down; EventSource will retry */ }
+  const es = new EventSource("/events");
+  es.onopen = () => {
+    setConn(true);
+    if (connectedOnce) refresh().catch(() => {});
+    connectedOnce = true;
+  };
+  es.onerror = () => setConn(false);
+  // A dropped socket leaves readyState connecting before the next event.
+  setInterval(() => { if (es.readyState !== EventSource.OPEN) setConn(false); }, 500);
+  es.addEventListener("start", (ev) => { track(JSON.parse(ev.data)); render(); });
+  es.addEventListener("progress", (ev) => { track(JSON.parse(ev.data)); render(); });
+  es.addEventListener("done", (ev) => { applyDone(JSON.parse(ev.data)); render(); });
+  setInterval(() => {
+    const now = Date.now();
+    let changed = false;
+    for (const row of inflight.values()) {
+      if (!row._t0) continue;
+      row.elapsed_ms = now - row._t0;
+      changed = true;
+    }
+    if (changed) render();
+  }, 250);
+}
+boot();
+</script>
+</body>
+</html>
